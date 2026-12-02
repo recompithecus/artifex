@@ -17,6 +17,8 @@
 #include "../settings.h"
 #include "../input_bind.h"
 #include "../padscript.h"
+#include "stick_deadzone.h"
+#include "pad_order.h"
 
 enum {
     BTN_A = 0, BTN_B, BTN_X, BTN_Y, BTN_LSTICK, BTN_RSTICK, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
@@ -32,8 +34,9 @@ static SDL_Gamepad *pad;
 static _Atomic int64_t sampling;
 
 // Players 2-4 (local multiplayer: Play Together): each further controller is the next player, Npad No. 2..4 (ids
-// 1..3), through the same controller bindings. Player 1 keeps the keyboard, the on-screen controller and the first
-// controller. LARECOMP_INPUT2 (same form as LARECOMP_INPUT) is a scripted player 2 for tests.
+// 1..3), through that player's controller bindings (player 1's until it has its own: runtime/hle/bindings.c
+// bind_pad_table). Player 1 keeps the keyboard, the on-screen controller and the first controller. LARECOMP_INPUT2
+// (same form as LARECOMP_INPUT) is a scripted player 2 for tests.
 #define EXTRA_PADS 3
 static SDL_Gamepad *extra_pad[EXTRA_PADS];
 static _Atomic uint64_t extra_buttons[EXTRA_PADS];
@@ -47,6 +50,7 @@ static bool script2_on(void) {
 }
 static bool extra_connected(int i) { return extra_pad[i] || (i == 0 && script2_on()); }
 static void style_changed(void);
+static void note_players(void);
 static bool real_gamepad(SDL_JoystickID id);
 
 // Host keys / buttons held by a test script (LARECOMP_HOST_INPUT, input_frame): they go through the bindings
@@ -69,7 +73,8 @@ static void recompute_keyboard(void) {
     key_ry = (held_key(g_bind_key[BIND_RS_UP]) - held_key(g_bind_key[BIND_RS_DOWN])) * 32767;
 }
 
-// Controller buttons (and the triggers as buttons) -> Switch buttons through g_bind_pad; the sticks stay the sticks.
+// Controller buttons (and the triggers as buttons) -> Switch buttons through the player's table (bind_pad_table); the
+// sticks stay the sticks.
 static void recompute_pad(void) {
     uint32_t host = test_pad;
     if (pad && !host_test) {
@@ -78,9 +83,10 @@ static void recompute_pad(void) {
         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
     }
+    const int16_t *t = bind_pad_table(1);
     uint64_t b = 0;
     for (int i = 0; i < BIND_PAD_COUNT; i++)
-        if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT && (host >> g_bind_pad[i] & 1)) b |= 1ull << i;
+        if (t[i] >= 0 && t[i] < PADB_HOST_COUNT && (host >> t[i] & 1)) b |= 1ull << i;
     pad_buttons = b;
     if (!pad || host_test) { pad_lx = test_lx, pad_ly = test_ly, pad_rx = pad_ry = 0; return; }
     pad_lx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
@@ -98,9 +104,10 @@ static void recompute_extra(int i) {
         if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
         if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
     }
+    const int16_t *t = bind_pad_table(i + 2);
     uint64_t b = 0;
     for (int k = 0; k < BIND_PAD_COUNT; k++)
-        if (g_bind_pad[k] >= 0 && g_bind_pad[k] < PADB_HOST_COUNT && (host >> g_bind_pad[k] & 1)) b |= 1ull << k;
+        if (t[k] >= 0 && t[k] < PADB_HOST_COUNT && (host >> t[k] & 1)) b |= 1ull << k;
     extra_buttons[i] = b;
     extra_lx[i] = g ? SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX) : 0;
     extra_ly[i] = g ? -SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY) : 0;
@@ -118,6 +125,7 @@ static void open_extra(SDL_JoystickID id) {
             extra_pad[i] = SDL_OpenGamepad(id);
             if (!extra_pad[i]) return;
             LOG("[input] player %d: %s\n", i + 2, SDL_GetGamepadName(extra_pad[i]));
+            note_players();
             recompute_extra(i);
             style_changed();
             return;
@@ -199,16 +207,20 @@ bool input_user_blocked(const SDL_Event *e) {
 // LARECOMP_PAD_TYPE=xbox|playstation|nintendo pretends one is attached (tests).
 static _Atomic int pad_family;
 static _Atomic bool pad_connected;  // a gamepad is open (the on-screen controller hides)
-static void note_family(void) {
-    pad_connected = pad != NULL;
-    int f = 0;
-    if (pad) switch (SDL_GetGamepadType(pad)) {
-        case SDL_GAMEPAD_TYPE_XBOX360: case SDL_GAMEPAD_TYPE_XBOXONE: f = 1; break;
-        case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5: f = 2; break;
+static int family_of(SDL_Gamepad *g) {
+    if (g) switch (SDL_GetGamepadType(g)) {
+        case SDL_GAMEPAD_TYPE_XBOX360: case SDL_GAMEPAD_TYPE_XBOXONE: return 1;
+        case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5: return 2;
         default: break;
     }
+    return 0;
+}
+static void note_family(void) {
+    pad_connected = pad != NULL;
+    int f = family_of(pad);
     if (f != pad_family) LOG("[input] button prompts: %s controller\n", f == 1 ? "Xbox" : f == 2 ? "PlayStation" : "Nintendo / other");
     pad_family = f;
+    note_players();
 }
 int input_pad_family(void) {
     static int env = -2;
@@ -220,6 +232,219 @@ int input_pad_family(void) {
 }
 
 bool input_gamepad_connected(void) { return pad_connected; }
+
+// Which controller is each player's, for the Controls tab and a binding capture (runtime/ui/controls_ui.mm,
+// runtime/hle/bindings.c): player 1's is `pad` (none with "Controllers start at player 2"), player N's is
+// extra_pad[N - 2]. Those run on other threads than the one that opens and closes the controllers, so they get the
+// SDL joystick id and the family noted here each time one comes or goes, never the SDL_Gamepad itself.
+_Static_assert(BIND_PLAYERS == EXTRA_PADS + 1, "player 1 and the extra controllers' players");
+static _Atomic uint32_t player_pad_id[BIND_PLAYERS];
+static _Atomic int player_family[BIND_PLAYERS];
+static void note_players(void) {
+    for (int p = 0; p < BIND_PLAYERS; p++) {
+        SDL_Gamepad *g = p ? extra_pad[p - 1] : pad;
+        player_family[p] = family_of(g);
+        player_pad_id[p] = g ? SDL_GetGamepadID(g) : 0;
+    }
+}
+uint32_t input_player_pad(int player) { return player >= 1 && player <= BIND_PLAYERS ? player_pad_id[player - 1] : 0; }
+const char *input_player_pad_name(int player) {
+    uint32_t id = input_player_pad(player);
+    return id ? SDL_GetGamepadNameForID(id) : NULL;
+}
+// (player 1, and a player without a controller: as the editor always had it, LARECOMP_PAD_TYPE included)
+int input_player_family(int player) {
+    return player > 1 && input_player_pad(player) ? player_family[player - 1] : bind_label_family();
+}
+int input_pad_player(uint32_t id) {
+    for (int p = 0; id && p < BIND_PLAYERS; p++)
+        if (player_pad_id[p] == id) return p + 1;
+    return -1;
+}
+
+// The Controls tab's stick preview (runtime/ui/menu.mm, #98): the left stick (right: the right one) of that player's
+// controller as it is now, before the dead zone, y up as in recompute_pad; false when the player has no controller.
+// Read from the controller itself: while the menu is up its events don't reach input_handle_event, so pad_lx and the
+// rest stand still. The menu is drawn on the render thread and the main thread may close the controller meanwhile: it
+// is looked up by its id (input_player_pad) under SDL's lock.
+bool input_preview_stick(int player, int right, int32_t *x, int32_t *y) {
+    SDL_JoystickID id = input_player_pad(player);
+    SDL_LockJoysticks();
+    SDL_Gamepad *g = id ? SDL_GetGamepadFromID(id) : NULL;
+    if (g) {
+        *x = SDL_GetGamepadAxis(g, right ? SDL_GAMEPAD_AXIS_RIGHTX : SDL_GAMEPAD_AXIS_LEFTX);
+        *y = -SDL_GetGamepadAxis(g, right ? SDL_GAMEPAD_AXIS_RIGHTY : SDL_GAMEPAD_AXIS_LEFTY);
+    }
+    SDL_UnlockJoysticks();
+    return g != NULL;
+}
+
+// Controls > Controller order (runtime/ui/controls_ui.mm), as the Switch's "Change Grip/Order" screen. Its page keeps
+// a draft (pad_order.h): a controller that holds L + R joins in the lowest empty box, one that lets go and holds them
+// again for two seconds leaves its box. Nothing changes until the draft is confirmed: by the menu's confirm button
+// (A) on the controller in the lowest box, or Enter, and only once there is a player 1. Then the controllers that
+// joined become their boxes' players and the others follow in the order they had; a controller takes its player's
+// bindings, as when it is plugged in (bind_pad_table: they are the player's, not the controller's). The menu's back
+// button (B) on that controller, or on any while nobody has joined, or Esc, leaves everything as it was. Nothing of
+// the order is kept: the next start takes the controllers as SDL lists them again.
+// The page is drawn on the render thread, which only asks (order_request) and reads the draft's copy (order_box,
+// order_hold). The draft is kept and the controllers change players here, on the thread that opens and closes them:
+// the main thread's input_pad_order_event (runtime/ui/menu.mm menu_handle_event) and input_pad_order_tick
+// (menu_apply_window_requests).
+_Static_assert(PAD_ORDER_SLOTS == BIND_PLAYERS, "a box per player");
+static _Atomic int order_request;  // the page's: PAD_ORDER_OPEN / CANCEL / CONFIRM
+static _Atomic bool order_open;
+static PadOrder order;  // the draft (main thread)
+static _Atomic uint32_t order_box[BIND_PLAYERS];   // its boxes and the holds to leave, for the page
+static _Atomic uint64_t order_hold[BIND_PLAYERS];
+
+static SDL_Gamepad **order_slot(int i) { return i ? &extra_pad[i - 1] : &pad; }
+static SDL_Gamepad *order_pad(SDL_JoystickID id) {
+    for (int i = 0; i < PAD_ORDER_SLOTS; i++)
+        if (*order_slot(i) && SDL_GetGamepadID(*order_slot(i)) == id) return *order_slot(i);
+    return NULL;
+}
+static int order_first(void) { return pads_from_p2() ? 1 : 0; }
+static void order_publish(void) {
+    for (int i = 0; i < BIND_PLAYERS; i++) order_box[i] = order.box[i], order_hold[i] = order.hold[i];
+}
+
+// The menu's confirm (else back) button, as menu.mm's key_from_pad has them
+static SDL_GamepadButton order_button(bool confirm) {
+    extern bool menu_ab_swapped(void);  // runtime/ui/menu.mm
+    return confirm != menu_ab_swapped() ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH;
+}
+
+// The draft confirmed: the controllers to their players (pad_order_apply). None is opened or closed.
+static void order_apply(void) {
+    SDL_Gamepad *was[PAD_ORDER_SLOTS], *now[PAD_ORDER_SLOTS] = {NULL};
+    uint32_t id[PAD_ORDER_SLOTS];
+    int to[PAD_ORDER_SLOTS];
+    bool moved = false;
+    for (int i = 0; i < PAD_ORDER_SLOTS; i++) {
+        was[i] = *order_slot(i);
+        id[i] = was[i] ? SDL_GetGamepadID(was[i]) : 0;
+    }
+    pad_order_apply(&order, id, order_first(), to);
+    for (int i = 0; i < PAD_ORDER_SLOTS; i++) {
+        if (to[i] < 0) continue;
+        now[to[i]] = was[i];
+        if (to[i] == i) continue;
+        moved = true;
+        LOG("[input] controller order: player %d: %s\n", to[i] + 1, SDL_GetGamepadName(was[i]));
+    }
+    if (!moved) return;  // (they were those players already)
+    for (int i = 0; i < PAD_ORDER_SLOTS; i++) *order_slot(i) = now[i];
+    note_family();  // (and note_players)
+    recompute_pad();
+    for (int i = 0; i < EXTRA_PADS; i++) recompute_extra(i);
+    style_changed();
+}
+
+static void order_close(bool confirm) {
+    if (confirm && !pad_order_ready(&order, order_first())) return;  // (no player 1 yet: Esc / B to leave)
+    if (confirm) order_apply();
+    order_open = false;
+}
+
+// Main thread, before the menu sees the event (as bind_capture_event): true = the page took it. With the page up a
+// controller's buttons and sticks are its own, so L and R don't switch the menu's tabs and nothing moves its cursor;
+// a release still goes on to the menu, which then never keeps a button held from before the page as down. Guide and
+// Back + Start go on to the menu too, so a controller can still close it (input_pad_order_tick then cancels the
+// page). Enter and Esc are the page's; the other keys and the mouse stay the menu's. A controller unplugged is out of
+// the draft (the event goes on to input_handle_event, which closes it).
+bool input_pad_order_event(const SDL_Event *e) {
+    if (!order_open) return false;
+    switch (e->type) {
+    case SDL_EVENT_KEY_DOWN:
+        if (e->key.scancode == SDL_SCANCODE_ESCAPE || e->key.scancode == SDL_SCANCODE_AC_BACK) order_close(false);
+        else if (e->key.scancode != SDL_SCANCODE_RETURN && e->key.scancode != SDL_SCANCODE_KP_ENTER) return false;
+        else if (!e->key.repeat) order_close(true);
+        return true;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+        bool down = e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        if (e->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE || e->gbutton.button == SDL_GAMEPAD_BUTTON_BACK ||
+            e->gbutton.button == SDL_GAMEPAD_BUTTON_START) return false;  // (the menu's open / close: menu.mm)
+        SDL_Gamepad *g = order_pad(e->gbutton.which);
+        int lead = pad_order_lead(&order);
+        if (g && (e->gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ||
+                  e->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) {
+            pad_order_lr(&order, e->gbutton.which, SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) +
+                         SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER), SDL_GetTicks(), order_first());
+            order_publish();
+        } else if (down && e->gbutton.button == order_button(false)) {
+            if (lead < 0 || order.box[lead] == e->gbutton.which) order_close(false);
+        } else if (down && e->gbutton.button == order_button(true)) {
+            if (lead >= 0 && order.box[lead] == e->gbutton.which) order_close(true);
+        }
+        return down;
+    }
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        return true;
+    case SDL_EVENT_GAMEPAD_REMOVED:
+        pad_order_out(&order, e->gdevice.which, true);
+        order_publish();
+        return false;
+    default:
+        return false;
+    }
+}
+
+// Main thread, once per round of events: the page's requests, the menu closed under it, and the holds to leave
+void input_pad_order_tick(bool menu_open) {
+    int req = atomic_exchange(&order_request, 0);
+    if (!order_open) {
+        if (req != PAD_ORDER_OPEN || !menu_open) return;
+        memset(&order, 0, sizeof order);  // (a new draft: every box empty)
+        order_publish();
+        order_open = true;
+        return;
+    }
+    if (req == PAD_ORDER_CANCEL || !menu_open) { order_close(false); return; }
+    if (req == PAD_ORDER_CONFIRM) { order_close(true); return; }
+    if (pad_order_tick(&order, SDL_GetTicks())) order_publish();
+}
+
+// The page's side, from any thread
+void input_pad_order_request(int what) { order_request = what; }
+bool input_pad_order_active(void) { return order_open; }
+uint32_t input_pad_order_box(int player, float *leaving) {
+    if (player < 1 || player > BIND_PLAYERS) return 0;
+    uint64_t since = order_hold[player - 1], now = SDL_GetTicks();
+    float part = since ? (float)(now - since) / PAD_ORDER_LEAVE_MS : 0;
+    if (leaving) *leaving = part > 1 ? 1 : part;
+    return order_box[player - 1];
+}
+int input_pad_order_lead(void) {
+    for (int p = 1; p <= BIND_PLAYERS; p++)
+        if (order_box[p - 1]) return p;
+    return 0;
+}
+bool input_pad_order_ready(void) { return pads_from_p2() || order_box[0]; }
+int input_pad_order_button(bool confirm) { return order_button(confirm); }
+// What a controller holds right now, for the page's drawing of it: *held has a bit per PADB_* value (the triggers as
+// in recompute_pad), stick[] the left and the right stick's x and y (y up), *family its button names' (as
+// input_pad_family); false when it has gone. Read from the controller itself under SDL's lock, as
+// input_preview_stick.
+bool input_pad_order_state(uint32_t id, uint32_t *held, int32_t stick[4], int *family) {
+    SDL_LockJoysticks();
+    SDL_Gamepad *g = id ? SDL_GetGamepadFromID(id) : NULL;
+    if (g) {
+        uint32_t host = 0;
+        for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
+            if (SDL_GetGamepadButton(g, (SDL_GamepadButton)i)) host |= 1u << i;
+        if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
+        if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
+        *held = host;
+        stick[0] = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX);
+        stick[1] = -SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY);
+        stick[2] = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX);
+        stick[3] = -SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY);
+        *family = family_of(g);
+    }
+    SDL_UnlockJoysticks();
+    return g != NULL;
+}
 
 // (Android: the emulator's own keyboard, "qwerty2", has gamepad keys and SDL lists it as a gamepad; it would hide
 // the on-screen controller)
@@ -322,6 +547,7 @@ void input_handle_event(const SDL_Event *e) {
                 LOG("[input] player %d: controller removed\n", i + 2);
                 SDL_CloseGamepad(extra_pad[i]);
                 extra_pad[i] = NULL;
+                note_players();
                 recompute_extra(i);
                 style_changed();
             }
@@ -357,7 +583,8 @@ static _Atomic int32_t script_lx, script_ly, script_rx, script_ry;
 // "frame:shot:<name>" saves the window (game + menus) to build/<name>.png.
 // LARECOMP_BIND_TEST="frame:pad|key:<input>:<host>,..." starts a rebind capture of <input> (bind_* name: a, zl,
 //   ls_up...) at that frame (the Controls tab shows it waiting) and presses <host> 90 frames later ("esc" cancels,
-//   "wait" lets it time out); "frame:reset:pad|key" resets to the defaults.
+//   "wait" lets it time out); "frame:reset:pad|key" resets to the defaults. pad2 / pad3 / pad4 in place of pad:
+//   that player's controller bindings (pad is player 1's).
 static void push_key(SDL_Scancode sc, SDL_Keymod mod, bool down) {
     SDL_Event e;
     memset(&e, 0, sizeof e);
@@ -532,12 +759,18 @@ static void host_test_frame(uint64_t frame) {
         for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             unsigned long start = 0;
             char dev[8] = "", in[16] = "", host[40] = "";
-            if (sscanf(tok, "%lu:%7[a-z]:%15[a-z_]:%39[^:]", &start, dev, in, host) < 3) continue;
-            if (!strcmp(dev, "reset")) { if (frame == start) bind_reset(!strcmp(in, "key") ? BIND_DEV_KEY : BIND_DEV_PAD); continue; }
+            if (sscanf(tok, "%lu:%7[a-z0-9]:%15[a-z_0-9]:%39[^:]", &start, dev, in, host) < 3) continue;
+            const char *pn = !strcmp(dev, "reset") ? in : dev;  // "pad2".."pad4": that player (else player 1)
+            int player = !strncmp(pn, "pad", 3) && pn[3] >= '2' && pn[3] <= '0' + BIND_PLAYERS && !pn[4]
+                             ? pn[3] - '0' : 1;
+            if (!strcmp(dev, "reset")) {
+                if (frame == start) bind_reset(!strcmp(in, "key") ? BIND_DEV_KEY : BIND_DEV_PAD, player);
+                continue;
+            }
             int d = !strcmp(dev, "key") ? BIND_DEV_KEY : BIND_DEV_PAD;
             if (frame == start) {
                 LOG("[input] test: capture %s %s\n", dev, in);
-                bind_capture_begin(d, bind_slot_from_name(in));
+                bind_capture_begin(d, player, bind_slot_from_name(in));
             }
             if (frame == start + 90 && strcmp(host, "wait")) {
                 SDL_Event e;
@@ -687,6 +920,11 @@ uint64_t input_buttons_now(void) {
     return (menu_input_captured() ? 0 : key_buttons | pad_buttons | touch_buttons_dpad()) | script_buttons;
 }
 
+// The pad state player 1's game reads, each time it reads it (a game's play recorder: games/smm2/playrec.c).
+__attribute__((weak)) void game_pad_read(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    (void)buttons, (void)lx, (void)ly, (void)rx, (void)ry;
+}
+
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
 // NpadFullKeyState / NpadHandheldState / NpadJoy*State share this layout (0x28 bytes):
@@ -702,9 +940,13 @@ static void fill_state(Cpu *c, uint8_t *s, uint32_t id, bool single) {
         if (!extra_connected(i) || padscript_active()) return;
         bool menu = menu_input_captured();
         uint64_t b = menu ? 0 : extra_buttons[i] | (i == 0 ? script2_buttons : 0);
-        int32_t lx = menu ? 0 : clamp_axis(extra_lx[i] + (i == 0 ? script2_lx : 0));
-        int32_t ly = menu ? 0 : clamp_axis(extra_ly[i] + (i == 0 ? script2_ly : 0));
-        int32_t rx = menu ? 0 : extra_rx[i], ry = menu ? 0 : extra_ry[i];
+        // the controller's sticks past their dead zones (Controls > Sticks, #98; off: as they are), before the script's
+        int32_t plx = extra_lx[i], ply = extra_ly[i], prx = extra_rx[i], pry = extra_ry[i];
+        stick_deadzone(&plx, &ply, g_settings.stick_deadzone_l);
+        stick_deadzone(&prx, &pry, g_settings.stick_deadzone_r);
+        int32_t lx = menu ? 0 : clamp_axis(plx + (i == 0 ? script2_lx : 0));
+        int32_t ly = menu ? 0 : clamp_axis(ply + (i == 0 ? script2_ly : 0));
+        int32_t rx = menu ? 0 : prx, ry = menu ? 0 : pry;
         if (lx < -16000) b |= 1ull << 16;
         if (ly > 16000) b |= 1ull << 17;
         if (lx > 16000) b |= 1ull << 18;
@@ -719,9 +961,28 @@ static void fill_state(Cpu *c, uint8_t *s, uint32_t id, bool single) {
         return;
     }
     if (id != 0) return;  // docked: Handheld stays disconnected
-    if (padscript_active()) {  // a scripted replay (RECOMP_PAD_SCRIPT): the script's buttons alone, sticks at rest
-        *(uint64_t *)(s + 8) = padscript_buttons();
+    {   // a direct boot's tick (games/smm2/mods/boot.c), once per presented frame, on the game's main thread
+        extern void boot_game_tick(Cpu *c);
+        extern uint64_t renderer_present_count(void);
+        static uint64_t boot_frame = ~0ull;
+        if (renderer_present_count() != boot_frame) { boot_frame = renderer_present_count(); boot_game_tick(c); }
+    }
+    if (padscript_active()) {  // a scripted replay (RECOMP_PAD_SCRIPT): the script's buttons and sticks alone
+        uint64_t b = padscript_buttons();
+        int32_t lx, ly, rx, ry;
+        padscript_sticks(&lx, &ly, &rx, &ry);
+        if (lx < -16000) b |= 1ull << 16;   // (the stick directions as above)
+        if (ly > 16000) b |= 1ull << 17;
+        if (lx > 16000) b |= 1ull << 18;
+        if (ly < -16000) b |= 1ull << 19;
+        if (rx < -16000) b |= 1ull << 20;
+        if (ry > 16000) b |= 1ull << 21;
+        if (rx > 16000) b |= 1ull << 22;
+        if (ry < -16000) b |= 1ull << 23;
+        *(uint64_t *)(s + 8) = b;
+        *(int32_t *)(s + 16) = lx, *(int32_t *)(s + 20) = ly, *(int32_t *)(s + 24) = rx, *(int32_t *)(s + 28) = ry;
         *(uint32_t *)(s + 32) = 1;  // IsConnected
+        game_pad_read(b, lx, ly, rx, ry);  // (what the game read, as for a controller: a replay records it again)
         return;
     }
     extern void warp_game_tick(Cpu *c);
@@ -770,9 +1031,15 @@ static void fill_state(Cpu *c, uint8_t *s, uint32_t id, bool single) {
         if (g_inject_plus > 0) { until = renderer_present_count() + 10; g_inject_plus = 0; }
         if (renderer_present_count() < until) b |= 1ull << BTN_PLUS;
     }
-    int32_t lx = clamp_axis((menu ? 0 : key_lx + pad_lx + touch_lx) + script_lx);
-    int32_t ly = clamp_axis((menu ? 0 : key_ly + pad_ly + touch_ly) + script_ly);
-    int32_t rx = clamp_axis((menu ? 0 : key_rx + pad_rx) + script_rx), ry = clamp_axis((menu ? 0 : key_ry + pad_ry) + script_ry);
+    // the controller's sticks past their dead zones (Controls > Sticks, #98; off: as they are): the keyboard, the
+    // on-screen stick and scripts have none
+    int32_t plx = pad_lx, ply = pad_ly, prx = pad_rx, pry = pad_ry;
+    stick_deadzone(&plx, &ply, g_settings.stick_deadzone_l);
+    stick_deadzone(&prx, &pry, g_settings.stick_deadzone_r);
+    int32_t lx = clamp_axis((menu ? 0 : key_lx + plx + touch_lx) + script_lx);
+    int32_t ly = clamp_axis((menu ? 0 : key_ly + ply + touch_ly) + script_ly);
+    int32_t rx = clamp_axis((menu ? 0 : key_rx + prx) + script_rx);
+    int32_t ry = clamp_axis((menu ? 0 : key_ry + pry) + script_ry);
     extern bool mirror_input(void);  // mirror mode, the world on screen (runtime/hle/mirror.c): left and right swap
     bool mirrored = !menu && mirror_input();
     if (mirrored) {
@@ -826,6 +1093,7 @@ static void fill_state(Cpu *c, uint8_t *s, uint32_t id, bool single) {
     *(int32_t *)(s + 24) = rx;
     *(int32_t *)(s + 28) = ry;
     *(uint32_t *)(s + 32) = 1;  // IsConnected
+    game_pad_read(b, lx, ly, rx, ry);
 }
 
 #define FILL1 fill_state(c, (uint8_t *)(uintptr_t)c->x[0], *(uint32_t *)(uintptr_t)c->x[1], true)
