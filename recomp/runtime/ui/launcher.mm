@@ -235,6 +235,7 @@ static void config_save(void) {
 
 // Before every boot: the SMM1 dump the player chose, for the SMM1 mods (games/smm2/mods/smm1/smm1_data.c)
 extern "C" void launcher_boot_env(void) {
+    return;  // No optional SMM1 input paths from setup configuration in managed mode.
     config_load();
     if (!g_cfg.smm1.empty() && !getenv("RECOMP_SMM1_DUMP")) env_set("RECOMP_SMM1_DUMP", g_cfg.smm1.c_str());
 }
@@ -478,6 +479,7 @@ static std::string read_text(const std::string &p) {
 
 // Runs a setup script, following its "@" lines (step text, progress lo..hi, what it found, its error). true: it worked.
 static bool run_script(int step, const std::vector<std::string> &args, const std::string &log, float lo, float hi) {
+    return false;  // No target extraction/bootstrap, even via a future setup caller.
     std::vector<const char *> av;
     for (auto &a : args) av.push_back(a.c_str());
     av.push_back(NULL);
@@ -698,6 +700,7 @@ static void *update_thread(void *) {
     return NULL;
 }
 extern "C" void launcher_update_check_start(void) {
+    return;  // Nix owns updates; no network update check or installer.
     static bool started;
     if (started || (getenv("RECOMP_NO_UPDATE_CHECK") && !getenv("RECOMP_UPDATE_TAGS"))) return;
     config_load();
@@ -994,6 +997,8 @@ static void ios_card(bool ready, float s) {
 
 // ------------------------------------------------------------------ the screen
 extern "C" void launcher_run(const char *root) {
+    fprintf(stderr, "Prepare owned game files off-device on aka; managed runtime cannot open setup.\n");
+    exit(2);
     g_root = root;
     config_load();
     // suggestions for what isn't chosen yet: the keys and firmware an emulator already has
