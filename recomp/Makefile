@@ -230,6 +230,20 @@ UIFLAGS  := -x c++
 GAMELIB  := $(B)/$(GAME_ID)game.so
 GAMELIB_LDFLAGS := -shared $(LLD)
 GAMELIB_SHARED := -shared
+ifeq ($(HEADLESS),1)
+# HEADLESS=1: no window, no GPU (runtime/nvn/null/null.c): the null renderer in place of Vulkan, no overlay menu or
+# setup screen (runtime/ui), no ImGui; links SDL3 alone (its dummy video driver). Its own build folder.
+B        := $(B)-headless
+GEN_OBJ  := $(patsubst %.c,$(B)/obj/%.o,$(patsubst $(GEN)/%,%,$(GEN_SRC))) $(B)/obj/tools/gamelib_entry.o
+EXE      := $(B)/$(GAME_ID)recomp
+GAMELIB  := $(B)/$(GAME_ID)game.so
+LDFLAGS  := $(LLD) -rdynamic $(if $(DEPS),-L$(DEPS)/lib -Wl$(comma)-rpath$(comma)$(DEPS)/lib) -lSDL3 -lpthread -ldl -lm
+BACKEND_SRC := runtime/nvn/null/null.c
+BACKEND_OBJ := $(B)/rt/nvn/null/null.o
+OSFLAGS  += -DRECOMP_HEADLESS
+UI_OBJ   :=
+IMGUI_OBJ :=
+endif
 else
 EXE      := $(B)/$(GAME_ID)recomp.exe
 DEPINC   := $(if $(DEPS),-I$(DEPS)/include)
@@ -396,6 +410,7 @@ $(B)/rt/ui/%.o: runtime/ui/%.mm $(RT_HDRS)
 # the tag, e.g. v0.1.0 (release builds pass RECOMP_VERSION=<tag>), else git's description, else "dev"
 RECOMP_VERSION ?= $(shell git describe --tags --match 'v[0-9]*' 2>/dev/null || echo dev)
 $(B)/rt/ui/launcher.o: CXXFLAGS += -DRECOMP_VERSION='"$(RECOMP_VERSION)"'
+$(B)/rt/games/smm2/playrec.o: RTFLAGS += -DRECOMP_VERSION='"$(RECOMP_VERSION)"'  # (a play recording's meta.json)
 $(B)/rt/ui/menu.o: CXXFLAGS += -DRECOMP_VERSION='"$(RECOMP_VERSION)"'  # (the menu's About row)
 $(B)/rt/ui/launcher.o: runtime/gamebuild.h runtime/paths.h
 
@@ -569,6 +584,38 @@ build/test_bg_mute: tools/test_bg_mute.c runtime/services/bg_mute.h
 	$(HOSTCC_TEST) -O1 -Wall -o $@ tools/test_bg_mute.c -lm
 test-bg-mute: build/test_bg_mute
 	./build/test_bg_mute
+
+# Controls: which player a larecomp.ini bind_pad_* key is for (runtime/input_bind.h), no game files
+build/test_bind_ini: tools/test_bind_ini.c runtime/input_bind.h
+	@mkdir -p build
+	$(HOSTCC_TEST) -O1 -Wall -o $@ tools/test_bind_ini.c
+test-bind-ini: build/test_bind_ini
+	./build/test_bind_ini
+.PHONY: test-bind-ini
+
+# Controls > Sticks: a stick's dead zone (runtime/hle/stick_deadzone.h), no game files
+build/test_stick_deadzone: tools/test_stick_deadzone.c runtime/hle/stick_deadzone.h
+	@mkdir -p build
+	$(HOSTCC_TEST) -O1 -Wall -o $@ tools/test_stick_deadzone.c -lm
+test-stick-deadzone: build/test_stick_deadzone
+	./build/test_stick_deadzone
+.PHONY: test-stick-deadzone
+
+# The name entry's character set for the console's fonts (runtime/ui/glyph_set.h), no game files
+build/test_glyph_set: tools/test_glyph_set.c runtime/ui/glyph_set.h
+	@mkdir -p build
+	$(HOSTCC_TEST) -O1 -Wall -o $@ tools/test_glyph_set.c
+test-glyph-set: build/test_glyph_set
+	./build/test_glyph_set
+.PHONY: test-glyph-set
+
+# Controls > Controller order: who becomes which player (runtime/hle/pad_order.h), no game files
+build/test_pad_order: tools/test_pad_order.c runtime/hle/pad_order.h
+	@mkdir -p build
+	$(HOSTCC_TEST) -O1 -Wall -o $@ tools/test_pad_order.c
+test-pad-order: build/test_pad_order
+	./build/test_pad_order
+.PHONY: test-pad-order
 
 # Shader compile-ahead alone: scan a RomFS folder, translate, compile (tools/test_shader_ahead.m)
 build/test_shader_ahead: tools/test_shader_ahead.m runtime/nvn/shader_ahead.c runtime/nvn/shader_ahead.h runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/program.c runtime/nvn/maxwell/shader.h runtime/zstd_lib.c
