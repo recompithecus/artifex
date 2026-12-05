@@ -303,19 +303,6 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-') root = arg_root;
     }
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
-    {   // tests on a device without a shell (iOS): recomp-test.env in the data root, KEY=value lines, sets the environment
-        FILE *f = fopen("recomp-test.env", "r");
-        char line[1024];
-        while (f && fgets(line, sizeof line, f)) {
-            line[strcspn(line, "\r\n")] = 0;
-            char *eq = strchr(line, '=');
-            if (line[0] == '#' || !eq || eq == line) continue;
-            *eq = 0;
-            setenv(line, eq + 1, 1);
-            fprintf(stderr, "[main] recomp-test.env: %s set\n", line);
-        }
-        if (f) fclose(f);
-    }
     // The setup screen (runtime/ui/launcher.mm): in place of the game until the player's files are set up, and after
     // Quit to Start Screen. Then the game boots in its window.
     extern bool launcher_needed(const char *root, bool asked);
@@ -324,12 +311,12 @@ int main(int argc, char **argv) {
     extern void launcher_update_check_start(void);
     launcher_update_check_start();  // (notifies only: the setup screen and the overlay menu's Mods tab)
     for (;;) {
-        if (launcher_needed(root, setup)) launcher_run(root);
-        else launcher_boot_env();
+        if (launcher_needed(root, setup)) FATAL("Prepare owned game files off-device on aka; managed runtime cannot open setup.\n");
+        launcher_boot_env();
         setup = false;
         boot(root);
         int kind = ui_run();  // window and input on the main thread; returns when a reboot is requested
         teardown();
-        if (kind == RT_REBOOT_TITLE) setup = true;  // (Quit to Start Screen: the setup screen)
+        if (kind == RT_REBOOT_TITLE) return 0;  // (Quit to Start Screen: the setup screen)
     }
 }
