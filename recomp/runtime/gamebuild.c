@@ -212,6 +212,7 @@ static bool find_tools(Tools *t, bool need_cc) {
 }
 
 bool gamebuild_available(void) {
+    return false;  // Korri: compiler/bootstrap only on aka.
     Tools t;
     return find_tools(&t, true);
 }
@@ -570,6 +571,8 @@ void gamebuild_free_objs(char **objs) {
 }
 
 bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size_t why_size) {
+    snprintf(why, why_size, "Prepare the owned game library off-device on aka with this runtime source.");
+    return false;
     uint64_t t0 = plat_now_ns();
     static bool registered;
     if (!registered) registered = true, atexit(end_all);
